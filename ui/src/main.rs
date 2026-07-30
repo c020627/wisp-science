@@ -74,6 +74,7 @@ const SIDEBAR_RESIZER_WIDTH: f64 = 10.0;
 const THEME_STORAGE_KEY: &str = "wisp-theme";
 const SIDE_CHAT_SCROLLER_ID: &str = "side-chat-scroller";
 const SIDE_CHAT_INPUT_ID: &str = "side-chat-input";
+const SCRATCH_TRANSITION_TARGET: &str = "__scratch__";
 
 /// Let component-owned inner surfaces consume Escape before the app-level
 /// stack sees it. The listener is capture-phase and owner-scoped, so it does
@@ -865,6 +866,8 @@ fn App() -> impl IntoView {
     refresh_library_items.call(());
     let project_info = create_rw_signal::<Option<ProjectInfo>>(None);
     let demo_mode = create_rw_signal(false); // true = the synthetic "Example project" is open
+    let scratch_mode = create_rw_signal(false);
+    let scratch_project_id = create_rw_signal(None::<String>);
     let project_open_error = create_rw_signal(None::<String>);
     let app_shell_entering = create_rw_signal(false);
     let project_transition_epoch = Rc::new(Cell::new(0u64));
@@ -1483,7 +1486,11 @@ fn App() -> impl IntoView {
         match mode {
             ComposerPickerMode::Artifact => spawn_local(async move {
                 let arg = to_value(
-                    &serde_json::json!({ "query": query, "limit": 40, "allProjects": true }),
+                    &serde_json::json!({
+                        "query": query,
+                        "limit": 40,
+                        "allProjects": !scratch_mode.get_untracked(),
+                    }),
                 )
                 .unwrap();
                 let v = invoke("search_artifacts", arg).await;
@@ -1495,6 +1502,9 @@ fn App() -> impl IntoView {
                     }
                 }
             }),
+            ComposerPickerMode::Session if scratch_mode.get_untracked() => {
+                picker_sessions.set(vec![]);
+            }
             ComposerPickerMode::Session => spawn_local(async move {
                 let needs_project = project_info.get_untracked().is_none();
                 let arg = to_value(&serde_json::json!({ "query": query, "limit": 40 })).unwrap();
@@ -1549,7 +1559,9 @@ fn App() -> impl IntoView {
                 });
                 let mut items: Vec<_> =
                     rows.into_iter().map(ComposerPickerItem::Artifact).collect();
-                items.extend(mention_compute_entries(&query, &execution_contexts.get()));
+                if !scratch_mode.get() {
+                    items.extend(mention_compute_entries(&query, &execution_contexts.get()));
+                }
                 items
             }
             Some(ComposerPickerMode::Session) => {
@@ -1566,7 +1578,8 @@ fn App() -> impl IntoView {
                     )
                 });
                 let mut items: Vec<_> = rows.into_iter().map(ComposerPickerItem::Session).collect();
-                if let Some(project) = project_info.get() {
+                if !scratch_mode.get() {
+                    if let Some(project) = project_info.get() {
                     if query.is_empty()
                         || "project".contains(&query)
                         || project.name.to_lowercase().contains(&query)
@@ -1578,6 +1591,7 @@ fn App() -> impl IntoView {
                                 name: project.name,
                             },
                         );
+                    }
                     }
                 }
                 items
@@ -6471,6 +6485,235 @@ fn App() -> impl IntoView {
         }
     });
 
+    let close_scratch = {
+        let transition_target = project_transition_target.clone();
+        let transition_epoch = project_transition_epoch.clone();
+        let open_gate = project_open_gate.clone();
+        Callback::new(move |_: ()| {
+            transition_epoch.set(transition_epoch.get().wrapping_add(1));
+            *transition_target.borrow_mut() = None;
+            let project_id = scratch_project_id.get_untracked();
+            let visible_session = active_session.get_untracked();
+            let scratch_mcp_apps = visible_session
+                .as_ref()
+                .map(|session_id| {
+                    let prefix = format!("mcp-app:{session_id}:");
+                    mcp_apps.with_untracked(|apps| {
+                        apps.keys()
+                            .filter(|id| id.starts_with(&prefix))
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .unwrap_or_default();
+
+            scratch_project_id.set(None);
+            scratch_mode.set(false);
+            demo_mode.set(false);
+            show_projects.set(true);
+            app_shell_entering.set(false);
+            project_info.set(None);
+            active_session.set(None);
+            items.set(vec![]);
+            sessions.set(vec![]);
+            folders.set(vec![]);
+            session_history_cursor.set(None);
+            input.set(String::new());
+            attachments.set(vec![]);
+            composer_references.set(vec![]);
+            composer_quotes.set(vec![]);
+            session_specialist.set(None);
+            active_acp_agent_id.set(None);
+            provisional_acp_selection.set(None);
+            center_files.set(vec![]);
+            center_file.set(None);
+            center_split.set(false);
+            for instance_id in &scratch_mcp_apps {
+                close_mcp_app(instance_id);
+            }
+            mcp_apps.update(|apps| {
+                for instance_id in &scratch_mcp_apps {
+                    apps.remove(instance_id);
+                }
+            });
+            db_artifacts.set(vec![]);
+            if let Some(project_id) = project_id.as_deref() {
+                let active_is_scratch = active_terminal_id.get_untracked().is_some_and(|active| {
+                    terminal_sessions.get_untracked().iter().any(|session| {
+                        session.id == active && session.project_id == project_id
+                    })
+                });
+                terminal_sessions
+                    .update(|sessions| sessions.retain(|session| session.project_id != project_id));
+                if active_is_scratch {
+                    active_terminal_id
+                        .set(terminal_sessions.get_untracked().first().map(|s| s.id.clone()));
+                }
+            }
+            terminal_panel_open.set(false);
+            show_right.set(false);
+            if let Some(session_id) = visible_session {
+                transcripts.update(|cache| {
+                    cache.remove(&session_id);
+                });
+                transcript_pages.update(|cache| {
+                    cache.remove(&session_id);
+                });
+                conversation_outlines.update(|cache| {
+                    cache.remove(&session_id);
+                });
+                running.update(|ids| {
+                    ids.remove(&session_id);
+                });
+                pending_turns.update(|turns| {
+                    turns.remove(&session_id);
+                });
+                approval_pending.update(|ids| {
+                    ids.remove(&session_id);
+                });
+            }
+
+            let Some(project_id) = project_id else {
+                return;
+            };
+            let open_gate = open_gate.clone();
+            spawn_local(async move {
+                let _permit = acquire_project_open_gate(open_gate).await;
+                let args =
+                    to_value(&serde_json::json!({ "id": project_id })).unwrap();
+                match invoke_checked("close_scratch_chat", args).await {
+                    Ok(value) => {
+                        let Ok(closed) =
+                            serde_wasm_bindgen::from_value::<ClosedScratchChat>(value)
+                        else {
+                            return;
+                        };
+                        let ids = closed.session_ids.into_iter().collect::<HashSet<_>>();
+                        transcripts.update(|cache| cache.retain(|id, _| !ids.contains(id)));
+                        transcript_pages.update(|cache| cache.retain(|id, _| !ids.contains(id)));
+                        conversation_outlines
+                            .update(|cache| cache.retain(|id, _| !ids.contains(id)));
+                        session_model_ids
+                            .update(|cache| cache.retain(|id, _| !ids.contains(id)));
+                        center_tabs_by_session
+                            .update(|cache| cache.retain(|id, _| !ids.contains(id)));
+                        side_chat_by_session
+                            .update(|cache| cache.retain(|id, _| !ids.contains(id)));
+                        running.update(|values| values.retain(|id| !ids.contains(id)));
+                        approval_pending.update(|values| values.retain(|id| !ids.contains(id)));
+                        pending_turns.update(|values| values.retain(|id, _| !ids.contains(id)));
+                    }
+                    Err(error) => {
+                        project_open_error.set(Some(localize_backend(
+                            locale.get_untracked(),
+                            &js_error_text(error),
+                        )));
+                    }
+                }
+            });
+        })
+    };
+
+    let open_scratch = {
+        let transition_epoch = project_transition_epoch.clone();
+        let transition_target = project_transition_target.clone();
+        let open_gate = project_open_gate.clone();
+        Callback::new(move |_: ()| {
+            let restarting = scratch_mode.get_untracked();
+            let request_epoch = transition_epoch.get().wrapping_add(1);
+            transition_epoch.set(request_epoch);
+            *transition_target.borrow_mut() = Some(SCRATCH_TRANSITION_TARGET.into());
+
+            project_open_error.set(None);
+            status.set(String::new());
+            show_proj_menu.set(false);
+            demo_mode.set(false);
+            scratch_mode.set(true);
+            scratch_project_id.set(None);
+            if let Some(old) = active_session.get_untracked() {
+                if restarting {
+                    transcripts.update(|cache| {
+                        cache.remove(&old);
+                    });
+                } else {
+                    transcripts.update(|cache| {
+                        cache.insert(old, items.get_untracked());
+                    });
+                }
+            }
+            active_session.set(None);
+            items.set(vec![]);
+            sessions.set(vec![]);
+            folders.set(vec![]);
+            input.set(String::new());
+            attachments.set(vec![]);
+            composer_references.set(vec![]);
+            composer_quotes.set(vec![]);
+            session_specialist.set(None);
+            active_acp_agent_id.set(None);
+            provisional_acp_selection.set(None);
+            terminal_panel_open.set(false);
+            show_right.set(false);
+            project_info.set(None);
+            app_shell_entering.set(true);
+            show_projects.set(false);
+
+            let transition_epoch = transition_epoch.clone();
+            let transition_target = transition_target.clone();
+            let open_gate = open_gate.clone();
+            spawn_local(async move {
+                let _permit = acquire_project_open_gate(open_gate).await;
+                let current = || {
+                    project_transition_is_current(
+                        &transition_epoch,
+                        &transition_target,
+                        request_epoch,
+                        SCRATCH_TRANSITION_TARGET,
+                    )
+                };
+                if !current() {
+                    return;
+                }
+                let result = invoke_checked("start_scratch_chat", JsValue::UNDEFINED).await;
+                let parsed = result.map_err(js_error_text).and_then(|value| {
+                    serde_wasm_bindgen::from_value::<ScratchChat>(value)
+                        .map_err(|_| "Quick chat returned invalid metadata.".to_string())
+                });
+                if !current() {
+                    if let Ok(chat) = parsed {
+                        let args =
+                            to_value(&serde_json::json!({ "id": chat.project.id })).unwrap();
+                        let _ = invoke("close_scratch_chat", args).await;
+                    }
+                    return;
+                }
+                match parsed {
+                    Ok(chat) => {
+                        scratch_project_id.set(Some(chat.project.id.clone()));
+                        project_info.set(Some(chat.project));
+                        active_session.set(Some(chat.session_id));
+                        app_shell_entering.set(false);
+                        focus_composer();
+                    }
+                    Err(raw_error) => {
+                        scratch_mode.set(false);
+                        app_shell_entering.set(false);
+                        *transition_target.borrow_mut() = None;
+                        show_projects.set(true);
+                        project_open_error.set(Some(tf(
+                            locale.get_untracked(),
+                            "projects.open_failed",
+                            &[(
+                                "msg",
+                                &localize_backend(locale.get_untracked(), &raw_error),
+                            )],
+                        )));
+                    }
+                }
+            });
+        })
+    };
+
     // --- Top-nav project switcher + Project Settings ---
     // Every project-open entry point shares one epoch/target guard and one
     // serialized gate. A rapid A -> B switch can therefore never let A's late
@@ -6482,7 +6725,11 @@ fn App() -> impl IntoView {
         let open_gate = project_open_gate.clone();
         let load_session = load_session.clone();
         let app_shell_entering = app_shell_entering;
+        let close_scratch = close_scratch.clone();
         Callback::new(move |(project_id, session_id): (String, Option<String>)| {
+            if scratch_mode.get_untracked() {
+                close_scratch.call(());
+            }
             let request_epoch = transition_epoch.get().wrapping_add(1);
             transition_epoch.set(request_epoch);
             *transition_target.borrow_mut() = Some(project_id.clone());
@@ -6493,6 +6740,7 @@ fn App() -> impl IntoView {
             show_research_graph.set(false);
             research_graph.set(ResearchGraph::default());
             demo_mode.set(false);
+            scratch_mode.set(false);
             // Stash the transcript we're leaving, like every other switch path —
             // dropping it made running sessions "roll back" on return (#194).
             if let Some(old) = active_session.get() {
@@ -6636,6 +6884,7 @@ fn App() -> impl IntoView {
     // repointing the current window — it's the "enter a project here" surface.
     let opens_in_project_window = move |project_id: &str| -> bool {
         !show_projects.get_untracked()
+            && !scratch_mode.get_untracked()
             && matches!(project_info.get_untracked(), Some(p) if p.id != project_id)
     };
     // Switch the active project inline (same guarded flow as the Projects screen).
@@ -6945,30 +7194,42 @@ fn App() -> impl IntoView {
         Callback::new(move |(path, name, kind): (String, String, String)| {
             modal_artifact.set(Some((path, name, kind)));
         });
-    let palette_new_session = Callback::new(move |_: ()| {
-        demo_mode.set(false);
-        if let Some(old) = active_session.get() {
-            transcripts.update(|m| {
-                m.insert(old, items.get());
-            });
-        }
-        attachments.set(vec![]);
-        composer_references.set(vec![]);
-        composer_quotes.set(vec![]);
-        sel_artifact.set(0);
-        right_tab.set(RightTab::Artifacts);
-        spawn_local(async move {
-            let Some(id) = invoke("new_session", JsValue::UNDEFINED).await.as_string() else {
-                status.set(t(locale.get(), "status.send_failed").into());
+    let palette_new_session = {
+        let open_scratch = open_scratch.clone();
+        let close_scratch = close_scratch.clone();
+        Callback::new(move |_: ()| {
+            if scratch_mode.get_untracked() {
+                close_scratch.call(());
+                open_scratch.call(());
                 return;
-            };
-            active_session.set(Some(id));
-            items.set(vec![]);
-            refresh_session_history();
-            focus_composer();
-        });
-    });
+            }
+            demo_mode.set(false);
+            if let Some(old) = active_session.get() {
+                transcripts.update(|m| {
+                    m.insert(old, items.get());
+                });
+            }
+            attachments.set(vec![]);
+            composer_references.set(vec![]);
+            composer_quotes.set(vec![]);
+            sel_artifact.set(0);
+            right_tab.set(RightTab::Artifacts);
+            spawn_local(async move {
+                let Some(id) = invoke("new_session", JsValue::UNDEFINED).await.as_string() else {
+                    status.set(t(locale.get(), "status.send_failed").into());
+                    return;
+                };
+                active_session.set(Some(id));
+                items.set(vec![]);
+                refresh_session_history();
+                focus_composer();
+            });
+        })
+    };
     let palette_project_settings = Callback::new(move |_: ()| {
+        if scratch_mode.get_untracked() {
+            return;
+        }
         spawn_local(async move {
             let v = invoke("get_project_settings", JsValue::UNDEFINED).await;
             if let Ok(s) = serde_wasm_bindgen::from_value::<ProjectSettings>(v) {
@@ -6988,7 +7249,10 @@ fn App() -> impl IntoView {
         });
     });
     let export_current_project = Callback::new(move |_: ()| {
-        if show_projects.get_untracked() || demo_mode.get_untracked() {
+        if show_projects.get_untracked()
+            || demo_mode.get_untracked()
+            || scratch_mode.get_untracked()
+        {
             return;
         }
         let Some(id) = project_info.get_untracked().map(|project| project.id) else {
@@ -7019,23 +7283,36 @@ fn App() -> impl IntoView {
         let manage_skills = palette_manage_skills.clone();
         let run_update_check = run_update_check.clone();
         let export_current_project = export_current_project.clone();
+        let close_scratch = close_scratch.clone();
         Callback::new(move |action: &'static str| match action {
             "new" => new_session.call(()),
             "search" => command_palette_open.set(true),
             "commands" => action_palette_open.set(true),
-            "projects" => show_projects.set(true),
+            "projects" => {
+                if scratch_mode.get_untracked() {
+                    close_scratch.call(());
+                } else {
+                    show_projects.set(true);
+                }
+            }
             "library" => show_library.update(|show| *show = !*show),
             "settings" => {
                 show_settings.set(true);
                 settings_section.set("models".into());
             }
             "import-codex" => {
-                if project_info.get_untracked().is_some() && !demo_mode.get_untracked() {
+                if project_info.get_untracked().is_some()
+                    && !demo_mode.get_untracked()
+                    && !scratch_mode.get_untracked()
+                {
                     show_session_import.set(Some(SessionImportProvider::Codex));
                 }
             }
             "import-claude" => {
-                if project_info.get_untracked().is_some() && !demo_mode.get_untracked() {
+                if project_info.get_untracked().is_some()
+                    && !demo_mode.get_untracked()
+                    && !scratch_mode.get_untracked()
+                {
                     show_session_import.set(Some(SessionImportProvider::Claude));
                 }
             }
@@ -7049,6 +7326,8 @@ fn App() -> impl IntoView {
                 open_external_url("https://github.com/xuzhougeng/wisp-science/issues".into())
             }
             "toggle-sidebar" => show_sidebar.update(|show| *show = !*show),
+            "artifacts" | "notebook" | "files" | "provenance" | "contexts" | "side-chat"
+                if scratch_mode.get_untracked() => {}
             "artifacts" => {
                 ensure_right_tab(RightTab::Artifacts, show_right, open_right_tabs, right_tab)
             }
@@ -7141,9 +7420,16 @@ fn App() -> impl IntoView {
             let _ = listen("native-menu-action", &native_menu_js).await;
         });
     }
-    let palette_project_id = Signal::derive(move || project_info.get().map(|p| p.id));
+    let palette_project_id = Signal::derive(move || {
+        (!scratch_mode.get())
+            .then(|| project_info.get().map(|project| project.id))
+            .flatten()
+    });
     let has_current_project = Signal::derive(move || {
-        project_info.get().is_some() && !show_projects.get() && !demo_mode.get()
+        project_info.get().is_some()
+            && !show_projects.get()
+            && !demo_mode.get()
+            && !scratch_mode.get()
     });
     let shortcut_action = palette_action.clone();
     window_event_listener(ev::keydown, move |ev| {
@@ -7239,6 +7525,7 @@ fn App() -> impl IntoView {
             open_project_session=palette_open_session
             open_settings=Callback::new(move |section: Option<String>| open_settings_fn(section))
             open_library=Callback::new(move |_| show_library.set(true))
+            open_scratch=open_scratch
         />
         <SessionImportModal
             locale=locale
@@ -7819,7 +8106,7 @@ fn App() -> impl IntoView {
             on:contextmenu=on_context_menu>
         <Sidebar
             state=SidebarState {
-                locale, show_sidebar, sidebar_w, show_proj_menu, show_projects, demo_mode, project_info, proj_list,
+                locale, show_sidebar, sidebar_w, show_proj_menu, show_projects, demo_mode, scratch_mode, project_info, proj_list,
                 sessions, folders, drag_session, drop_target, active_session, running,
                 attention: approval_pending,
                 rename_session_input, rename_session_target, collapsed_folders, folder_modal_input,
@@ -7832,6 +8119,7 @@ fn App() -> impl IntoView {
             toggle_proj_menu=Callback::new(toggle_proj_menu)
             open_proj_settings=Callback::new(open_proj_settings)
             switch_project=switch_project
+            close_scratch=close_scratch
             new_session=Callback::new(new_session)
             new_folder=Callback::new(new_folder)
             open_files=Callback::new(open_files)
@@ -7903,7 +8191,10 @@ fn App() -> impl IntoView {
                                     } else { Some(t.to_string()) }
                                 }
                                 _ => None,
-                            }).unwrap_or_else(|| i18n::t(loc, "center.new_session").into())
+                            }).unwrap_or_else(|| i18n::t(
+                                loc,
+                                if scratch_mode.get() { "scratch.title" } else { "center.new_session" },
+                            ).into())
                         }}</span>
                     </button>
                     <For
@@ -7999,37 +8290,43 @@ fn App() -> impl IntoView {
                         </div>
                     })}
                 </div>
-                <button class="icon-btn" title=move || t(locale.get(), "contexts.open_terminal")
-                    class:active=move || terminal_panel_open.get()
-                    on:click=move |_| {
-                        if terminal_sessions.get_untracked().is_empty() {
-                            open_terminal_for_context.call("local".into());
-                        } else {
-                            let should_open = !terminal_panel_open.get_untracked();
-                            if should_open && active_terminal_id.get_untracked().is_none() {
-                                if let Some(session) = terminal_sessions.get_untracked().first() {
-                                    active_terminal_id.set(Some(session.id.clone()));
-                                }
-                            }
-                            terminal_add_menu_open.set(false);
-                            terminal_panel_open.set(should_open);
-                        }
-                    }>{compose_icon("terminal")}</button>
-                <button class="icon-btn" title=move || t(locale.get(), "center.toggle_panel")
-                    class:active=move || show_right.get()
-                    on:click=move |_| {
-                        show_right.update(|open| {
-                            if *open {
-                                *open = false;
+                {move || (!scratch_mode.get()).then(|| view! {
+                    <button class="icon-btn" title=move || t(locale.get(), "contexts.open_terminal")
+                        class:active=move || terminal_panel_open.get()
+                        on:click=move |_| {
+                            if terminal_sessions.get_untracked().is_empty() {
+                                open_terminal_for_context.call("local".into());
                             } else {
-                                if open_right_tabs.get_untracked().is_empty() {
-                                    open_right_tabs.set(DEFAULT_RIGHT_TABS.to_vec());
-                                    right_tab.set(RightTab::Artifacts);
+                                let should_open = !terminal_panel_open.get_untracked();
+                                if should_open && active_terminal_id.get_untracked().is_none() {
+                                    if let Some(session) = terminal_sessions.get_untracked().first() {
+                                        active_terminal_id.set(Some(session.id.clone()));
+                                    }
                                 }
-                                *open = true;
+                                terminal_add_menu_open.set(false);
+                                terminal_panel_open.set(should_open);
                             }
-                        });
-                    }><span class="gi panel"></span></button>
+                        }>
+                        {compose_icon("terminal")}
+                    </button>
+                })}
+                {move || (!scratch_mode.get()).then(|| view! {
+                    <button class="icon-btn" title=move || t(locale.get(), "center.toggle_panel")
+                        class:active=move || show_right.get()
+                        on:click=move |_| {
+                            show_right.update(|open| {
+                                if *open {
+                                    *open = false;
+                                } else {
+                                    if open_right_tabs.get_untracked().is_empty() {
+                                        open_right_tabs.set(DEFAULT_RIGHT_TABS.to_vec());
+                                        right_tab.set(RightTab::Artifacts);
+                                    }
+                                    *open = true;
+                                }
+                            });
+                        }><span class="gi panel"></span></button>
+                })}
             </div>
 
             {move || center_file.get().and_then(|path| {
@@ -9230,6 +9527,7 @@ fn App() -> impl IntoView {
                                     </div>
                                     <div class="compose-group">
                                         <div class="compose-group-label">{move || t(locale.get(), "composer.group_session")}</div>
+                                        <Show when=move || !scratch_mode.get()>
                                         <button type="button" class="compose-item"
                                             on:click=move |_| {
                                                 compose_menu_open.set(false);
@@ -9250,6 +9548,7 @@ fn App() -> impl IntoView {
                                             </span>
                                             <span class="compose-item-chevron">{compose_icon("chevron")}</span>
                                         </button>
+                                        </Show>
                                         <button type="button" class="compose-item"
                                             on:click=move |_| {
                                                 compose_menu_open.set(false);
@@ -9278,6 +9577,7 @@ fn App() -> impl IntoView {
                                     </div>
                                 </div>
                             })}
+                            <Show when=move || !scratch_mode.get()>
                             <button type="button" class="composer-compute"
                                 class:active=move || agent_menu_open.get()
                                 class:has-resource=move || !session_execution_contexts.get().is_empty()
@@ -9744,6 +10044,7 @@ fn App() -> impl IntoView {
                                 </div>
                                 }
                             })}
+                            </Show>
                         </div>
                         <div class="composer-buttons">
                             {move || (!models.get().is_empty() || !acp_agents.get().is_empty()).then(|| view! {
@@ -11338,7 +11639,7 @@ fn App() -> impl IntoView {
         }.into_view())}
         </div>
 
-        <Show when=move || !terminal_sessions.get().is_empty()>
+        <Show when=move || !scratch_mode.get() && !terminal_sessions.get().is_empty()>
             <section class="terminal-dock" data-testid="terminal-dock"
                 class:terminal-dock-hidden=move || !terminal_panel_open.get()
                 style=move || format!("height:{}px", terminal_h.get())>

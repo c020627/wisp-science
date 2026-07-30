@@ -14,6 +14,50 @@ impl Store {
         Ok(())
     }
 
+    pub async fn create_ephemeral_project(
+        &self,
+        id: &str,
+        name: &str,
+        workspace_dir: &str,
+    ) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        sqlx::query(
+            "INSERT INTO projects(id,name,description,workspace_dir,ephemeral,created_at,updated_at) \
+             VALUES(?,?,'',?,1,?,?) \
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name, workspace_dir=excluded.workspace_dir, \
+             ephemeral=1, updated_at=excluded.updated_at",
+        )
+        .bind(id)
+        .bind(name)
+        .bind(workspace_dir)
+        .bind(now)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn is_ephemeral_project(&self, id: &str) -> Result<bool> {
+        Ok(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM projects WHERE id=? AND ephemeral=1",
+            )
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await?
+                > 0,
+        )
+    }
+
+    pub async fn list_ephemeral_projects(&self) -> Result<Vec<(String, String)>> {
+        sqlx::query_as(
+            "SELECT id, COALESCE(workspace_dir,'') FROM projects WHERE ephemeral=1 ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(Into::into)
+    }
+
     pub async fn get_project(&self, id: &str) -> Result<Option<(String, String)>> {
         let row: Option<(String, String)> = sqlx::query_as(
             "SELECT COALESCE(name,''), COALESCE(workspace_dir,'') FROM projects WHERE id=?",
@@ -59,7 +103,8 @@ impl Store {
                     (SELECT COUNT(*) FROM frames f WHERE f.project_id = p.id AND f.parent_frame_id = f.id \
                        AND EXISTS (SELECT 1 FROM messages m WHERE m.frame_id = f.id AND m.role='user')) AS sessions, \
                     (SELECT COUNT(*) FROM artifacts a WHERE a.project_id = p.id) AS artifacts \
-             FROM projects p ORDER BY p.updated_at DESC, p.rowid DESC",
+             FROM projects p WHERE p.ephemeral=0 \
+             ORDER BY p.updated_at DESC, p.rowid DESC",
         )
         .fetch_all(&self.pool).await?;
         let mut out = vec![];

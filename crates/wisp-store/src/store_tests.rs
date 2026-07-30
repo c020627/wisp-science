@@ -1559,6 +1559,133 @@ async fn project_crud_and_listing() {
 }
 
 #[tokio::test]
+async fn ephemeral_projects_stay_out_of_durable_catalogs() {
+    let tmp = std::env::temp_dir().join(format!(
+        "wisp_store_ephemeral_{}.sqlite",
+        uuid::Uuid::new_v4()
+    ));
+    let store = Store::open(&tmp).await.unwrap();
+    store
+        .create_project("durable", "Durable", "/tmp/durable")
+        .await
+        .unwrap();
+    store
+        .create_ephemeral_project("scratch", "Quick chat", "/tmp/scratch")
+        .await
+        .unwrap();
+    assert!(store.is_ephemeral_project("scratch").await.unwrap());
+    assert_eq!(
+        store.list_ephemeral_projects().await.unwrap(),
+        vec![("scratch".into(), "/tmp/scratch".into())]
+    );
+
+    for (frame, project, message) in [
+        ("durable-frame", "durable", "keep me"),
+        ("scratch-frame", "scratch", "forget me"),
+    ] {
+        store
+            .create_frame(frame, project, "OPERON", "m")
+            .await
+            .unwrap();
+        store
+            .append_session_ui_event(
+                frame,
+                1,
+                "{\"kind\":\"Usage\",\"frame_id\":\"x\",\"round\":1,\"input\":10,\"output\":2,\"reasoning\":0,\"cached\":0,\"ctx_tokens\":0,\"max_context\":0}",
+            )
+            .await
+            .unwrap();
+        store
+            .append_message(frame, 1, &Message::user(message))
+            .await
+            .unwrap();
+        store
+            .save_artifact(
+                &format!("{frame}-artifact"),
+                project,
+                frame,
+                &format!("{message}.txt"),
+                "text/plain",
+                &format!("/tmp/{frame}.txt"),
+            )
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(store.list_projects().await.unwrap().len(), 1);
+    assert_eq!(
+        store.list_recent_sessions(10).await.unwrap()[0].0,
+        "durable-frame"
+    );
+    assert_eq!(
+        store.search_sessions(None, "", 10, None).await.unwrap()[0].id,
+        "durable-frame"
+    );
+    assert_eq!(
+        store.search_artifacts(None, "", 10, None).await.unwrap()[0].project_id,
+        "durable"
+    );
+    assert_eq!(
+        store
+            .search_sessions(Some("scratch"), "", 10, None)
+            .await
+            .unwrap()[0]
+            .id,
+        "scratch-frame"
+    );
+    assert_eq!(
+        store
+            .search_artifacts(Some("scratch"), "", 10, None)
+            .await
+            .unwrap()[0]
+            .project_id,
+        "scratch"
+    );
+    assert!(store
+        .get_session_reference("scratch-frame")
+        .await
+        .unwrap()
+        .is_some());
+    assert!(store
+        .get_artifact_detail("scratch-frame-artifact")
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        store.last_user_message_session().await.unwrap(),
+        Some(("durable-frame".into(), "durable".into()))
+    );
+    assert_eq!(
+        store.token_usage_by_session().await.unwrap()[0].id,
+        "durable-frame"
+    );
+    store
+        .insert_ask_user_request(
+            "scratch-question",
+            "scratch-frame",
+            r#"{"question":"Keep?"}"#,
+        )
+        .await
+        .unwrap();
+
+    store.delete_project("scratch").await.unwrap();
+    assert!(store.list_ephemeral_projects().await.unwrap().is_empty());
+    assert!(store
+        .load_messages("scratch-frame")
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        store
+            .poll_ask_user_answer("scratch-question")
+            .await
+            .unwrap(),
+        AskUserPoll::Gone
+    );
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
 async fn recent_sessions_detail_last_role() {
     let tmp =
         std::env::temp_dir().join(format!("wisp_store_recent_{}.sqlite", uuid::Uuid::new_v4()));
@@ -2084,6 +2211,7 @@ async fn store_open_records_migrations_and_seeds_local_context() {
             TURN_FILE_UNDO_MIGRATION.to_string(),
             SESSION_BRANCH_LINEAGE_MIGRATION.to_string(),
             ASK_USER_REQUESTS_MIGRATION.to_string(),
+            EPHEMERAL_PROJECTS_MIGRATION.to_string(),
         ]
     );
 

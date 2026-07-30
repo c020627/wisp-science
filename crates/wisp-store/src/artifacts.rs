@@ -217,10 +217,13 @@ impl Store {
                     END AS origin \
              FROM artifacts a JOIN projects p ON p.id=a.project_id \
              LEFT JOIN frames f ON f.id=a.root_frame_id \
-             WHERE (? IS NULL OR a.project_id=?) AND (? IS NULL OR a.id=?) \
+             WHERE (? IS NOT NULL OR ? IS NOT NULL OR p.ephemeral=0) \
+               AND (? IS NULL OR a.project_id=?) AND (? IS NULL OR a.id=?) \
                AND (?='' OR lower(a.filename) LIKE ?) \
              ORDER BY a.created_at DESC, a.filename ASC LIMIT ?",
         )
+        .bind(project_id)
+        .bind(artifact_id)
         .bind(project_id)
         .bind(project_id)
         .bind(artifact_id)

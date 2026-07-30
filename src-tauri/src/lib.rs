@@ -4130,6 +4130,11 @@ async fn send_message_inner(
         }
     }
     let _project_activity = state.begin_project_activity(&ap.id)?;
+    let ephemeral_project = state
+        .store
+        .is_ephemeral_project(&ap.id)
+        .await
+        .map_err(|error| error.to_string())?;
     let saved_binding = match session_id.as_deref().filter(|id| !id.is_empty()) {
         Some(id) => state
             .store
@@ -4334,8 +4339,8 @@ async fn send_message_inner(
     let session_profile_id = models::session_profile_id(&state.store, &frame_id).await;
     let model_label = models::session_label(&state.store, &frame_id).await;
     let specialist = specialists::session_specialist(&state.store, &frame_id).await;
-    let delegation_enabled =
-        delegation_runtime::session_delegation_enabled(&state.store, &frame_id).await;
+    let delegation_enabled = !ephemeral_project
+        && delegation_runtime::session_delegation_enabled(&state.store, &frame_id).await;
     let plan_mode_enabled = plan_mode::session_plan_mode(&state.store, &frame_id).await;
     let (provider, api_url, model, api_key, max_tokens, reasoning_effort) = match &specialist {
         Some(spec) if !spec.model_id.trim().is_empty() => {
@@ -4368,9 +4373,11 @@ async fn send_message_inner(
 
     // Route on accepted send, not on eventual execution. In particular, a
     // follow-up queued behind a long turn must become the target immediately.
-    channels::record_last_message_session(&state.store, &frame_id)
-        .await
-        .map_err(|error| format!("Failed to update the shared last-message route: {error}"))?;
+    if !ephemeral_project {
+        channels::record_last_message_session(&state.store, &frame_id)
+            .await
+            .map_err(|error| format!("Failed to update the shared last-message route: {error}"))?;
+    }
 
     // Get or create this session's runtime. The map mutex is dropped here —
     // the per-session `agent` mutex (not this map) is what the turn holds,
@@ -4496,40 +4503,42 @@ async fn send_message_inner(
         agent.add_tool(Box::new(browser_bridge::WebScreenshotTool::new(
             state.browser_bridge.clone(),
         )));
-        agent.add_tool(Box::new(run_context::RunInContextTool::new(
-            state.store.clone(),
-            state.run_manager.clone(),
-            ap.id.clone(),
-            Some(frame_id.clone()),
-        )));
-        agent.add_tool(Box::new(run_context::ConfigureSshTrustTool::new(
-            state.store.clone(),
-            state.run_manager.clone(),
-            Some(frame_id.clone()),
-        )));
-        agent.add_tool(Box::new(run_context::TransferBetweenContextsTool::new(
-            state.store.clone(),
-            state.run_manager.clone(),
-            ap.id.clone(),
-            Some(frame_id.clone()),
-        )));
-        agent.add_tool(Box::new(run_context::GetRunTool::new(
-            state.store.clone(),
-            ap.id.clone(),
-        )));
-        agent.add_tool(Box::new(run_context::MonitorRunTool::new(
-            state.store.clone(),
-            ap.id.clone(),
-        )));
-        agent.add_tool(Box::new(run_context::CancelRunTool::new(
-            state.store.clone(),
-            state.run_manager.clone(),
-            ap.id.clone(),
-        )));
-        agent.add_tool(Box::new(research_graph::ResearchGraphTool::new(
-            state.store.clone(),
-            ap.id.clone(),
-        )));
+        if !ephemeral_project {
+            agent.add_tool(Box::new(run_context::RunInContextTool::new(
+                state.store.clone(),
+                state.run_manager.clone(),
+                ap.id.clone(),
+                Some(frame_id.clone()),
+            )));
+            agent.add_tool(Box::new(run_context::ConfigureSshTrustTool::new(
+                state.store.clone(),
+                state.run_manager.clone(),
+                Some(frame_id.clone()),
+            )));
+            agent.add_tool(Box::new(run_context::TransferBetweenContextsTool::new(
+                state.store.clone(),
+                state.run_manager.clone(),
+                ap.id.clone(),
+                Some(frame_id.clone()),
+            )));
+            agent.add_tool(Box::new(run_context::GetRunTool::new(
+                state.store.clone(),
+                ap.id.clone(),
+            )));
+            agent.add_tool(Box::new(run_context::MonitorRunTool::new(
+                state.store.clone(),
+                ap.id.clone(),
+            )));
+            agent.add_tool(Box::new(run_context::CancelRunTool::new(
+                state.store.clone(),
+                state.run_manager.clone(),
+                ap.id.clone(),
+            )));
+            agent.add_tool(Box::new(research_graph::ResearchGraphTool::new(
+                state.store.clone(),
+                ap.id.clone(),
+            )));
+        }
         agent.add_tool(Box::new(specialist_tool::SaveSpecialistTool {
             store: state.store.clone(),
         }));
@@ -6012,7 +6021,22 @@ pub fn run() {
                     drain_pending_notify_target(window);
                 }
             }
-            tauri::WindowEvent::Destroyed => record_window_focus(window.label(), false),
+            tauri::WindowEvent::Destroyed => {
+                record_window_focus(window.label(), false);
+                let app = window.app_handle().clone();
+                let label = window.label().to_string();
+                let id = app
+                    .state::<AppState>()
+                    .active
+                    .read()
+                    .unwrap()
+                    .get(&label)
+                    .map(|project| project.id.clone())
+                    .filter(|id| project_commands::is_scratch_project_id(id));
+                tauri::async_runtime::spawn(async move {
+                    project_commands::close_window_scratch_chat(&app, &label, id).await;
+                });
+            }
             _ => {}
         })
         .setup(move |app| {
@@ -6027,6 +6051,10 @@ pub fn run() {
             std::fs::create_dir_all(&app_data).expect("create app data dir");
             let db_path = app_data.join("wisp.sqlite");
             let store = tauri::async_runtime::block_on(Store::open(&db_path)).expect("open store");
+            tauri::async_runtime::block_on(project_commands::purge_stale_scratch_projects(
+                &store, &app_data,
+            ))
+            .expect("purge stale quick chats");
             tauri::async_runtime::block_on(models::load_custom_credentials(&store))
                 .expect("load custom credentials");
             let library = tauri::async_runtime::block_on(LibraryStore::open(
@@ -6357,6 +6385,8 @@ pub fn run() {
             project_sync::project_sync_code,
             project_sync::join_synced_project,
             project_commands::create_project,
+            project_commands::start_scratch_chat,
+            project_commands::close_scratch_chat,
             project_commands::open_project,
             project_commands::open_project_window,
             project_commands::delete_project,

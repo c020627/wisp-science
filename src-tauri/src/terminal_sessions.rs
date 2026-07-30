@@ -232,6 +232,16 @@ impl TerminalManager {
         Ok(())
     }
 
+    pub fn close_project(&self, project_id: &str) {
+        lock(&self.state).sessions.retain(|_, session| {
+            if session.project_id != project_id {
+                return true;
+            }
+            let _ = session.terminate();
+            false
+        });
+    }
+
     pub fn shutdown_all(&self) {
         let sessions = lock(&self.state)
             .sessions

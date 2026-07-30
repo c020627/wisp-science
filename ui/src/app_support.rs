@@ -9911,6 +9911,7 @@ pub(super) fn ProjectsScreen(
     on_open_settings: Callback<()>,
     on_open_library: Callback<()>,
     on_open_demo: Callback<()>,
+    on_open_scratch: Callback<()>,
     on_search: Callback<()>,
 ) -> impl IntoView {
     let projects = create_rw_signal(Vec::<ProjectSummary>::new());
@@ -10255,6 +10256,11 @@ pub(super) fn ProjectsScreen(
                         aria-label=move || t(locale.get(), "sidebar.settings")
                         on:click=move |_| on_open_settings.call(())>
                         <span class="gi gear"></span>
+                    </button>
+                    <button type="button" class="btn-ghost projects-import"
+                        title=move || t(locale.get(), "projects.quick_chat_hint")
+                        on:click=move |_| on_open_scratch.call(())>
+                        <span class="gi bubble"></span><span>{move || t(locale.get(), "projects.quick_chat")}</span>
                     </button>
                     <button type="button" class="btn-ghost projects-import"
                         disabled=move || importing.get()

@@ -5345,6 +5345,38 @@ test("projects landing stays centered on wide windows", async ({ page }) => {
   })).toBeLessThanOrEqual(1200);
 });
 
+test("quick chat opens without a project and is discarded on close", async ({ page }) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Quick chat", exact: true }).click();
+
+  await expect(page.locator(".proj-name")).toHaveText("Quick chat");
+  await expect(page.getByText("Not attached to a project.")).toBeVisible();
+  await expect(newSessionButton(page)).toHaveCount(0);
+  await expect(page.locator(".sidebar").getByRole("button", { name: "Files" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Open terminal" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Toggle panel" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Agent options" })).toHaveCount(0);
+  await expect(composer(page)).toBeVisible();
+  await expect.poll(() => lastInvokeArgs(page, "open_project")).toBeNull();
+
+  await composer(page).fill("temporary hello");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect.poll(() => lastInvokeArgs(page, "send_message")).toMatchObject({
+    sessionId: "scratch-session-1",
+    message: "temporary hello",
+  });
+
+  await page.getByRole("button", { name: "Close and discard quick chat" }).click();
+  await expect(page.locator(".projects-screen")).toBeVisible();
+  await expect.poll(() => lastInvokeArgs(page, "close_scratch_chat")).toMatchObject({
+    id: "scratch-1",
+  });
+
+  await page.getByRole("button", { name: "Quick chat", exact: true }).click();
+  await expect(page.locator(".msg.user")).toHaveCount(0);
+  await expect(composer(page)).toHaveValue("");
+});
+
 test("Windows uses the integrated title bar without covering the project landing", async ({ browser }) => {
   const context = await browser.newContext({
     userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136 Safari/537.36",

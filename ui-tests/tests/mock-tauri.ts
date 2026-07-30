@@ -96,6 +96,7 @@ export function tauriMock(fixtures?: { xlsxBase64?: string; pptxBase64?: string 
   }));
   const mockFolders: Array<{ id: string; name: string }> = [];
   let activeProjectId = "default";
+  let scratchCounter = 0;
   let terminalCounter = 0;
   let mockUpdateCheck = {
     current_version: "0.9.0",
@@ -1184,6 +1185,27 @@ export function tauriMock(fixtures?: { xlsxBase64?: string; pptxBase64?: string 
             ((window as any).__projectOpenCompletions ??= []).push(activeProjectId);
             return { id: activeProjectId, name: activeProjectId === "other" ? "Other project" : project.name, workspace_dir: activeProjectId === "other" ? "/mock/other" : project.root, session_count: 0, updated_at: 1, running_count: 0, needs_you_count: 0 };
           }
+          case "start_scratch_chat": {
+            const id = `scratch-${++scratchCounter}`;
+            const sessionId = `scratch-session-${scratchCounter}`;
+            activeProjectId = id;
+            sessionModels[sessionId] = activeHttpModelId();
+            return {
+              project: {
+                ...project,
+                id,
+                name: "Quick chat",
+                root: `/mock/${id}`,
+                memory_file_count: 0,
+              },
+              sessionId,
+            };
+          }
+          case "close_scratch_chat": {
+            const id = String(arg("id") ?? "");
+            if (activeProjectId === id) activeProjectId = "default";
+            return { sessionIds: [`scratch-session-${scratchCounter}`] };
+          }
           case "create_project":
             activeProjectId = "default";
             return { id: "default", name: project.name, workspace_dir: project.root, session_count: 0, updated_at: 1, running_count: 0, needs_you_count: 0 };
@@ -1765,7 +1787,9 @@ export function tauriMock(fixtures?: { xlsxBase64?: string; pptxBase64?: string 
           }
           case "get_project_info":
             ((window as any).__projectInfoReads ??= []).push(activeProjectId);
-            return activeProjectId === "other"
+            return activeProjectId.startsWith("scratch-")
+              ? { ...project, id: activeProjectId, name: "Quick chat", root: `/mock/${activeProjectId}`, memory_file_count: 0 }
+              : activeProjectId === "other"
               ? { ...project, id: "other", name: "Other project", root: "/mock/other" }
               : project;
           case "get_project_settings":

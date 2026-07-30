@@ -16,6 +16,7 @@ pub(super) struct SidebarState {
     pub(super) show_proj_menu: RwSignal<bool>,
     pub(super) show_projects: RwSignal<bool>,
     pub(super) demo_mode: RwSignal<bool>,
+    pub(super) scratch_mode: RwSignal<bool>,
     pub(super) project_info: RwSignal<Option<ProjectInfo>>,
     pub(super) proj_list: RwSignal<Vec<ProjectSummary>>,
     pub(super) sessions: RwSignal<Vec<SessionInfo>>,
@@ -44,6 +45,7 @@ pub(super) fn Sidebar(
     toggle_proj_menu: Callback<web_sys::MouseEvent>,
     open_proj_settings: Callback<web_sys::MouseEvent>,
     switch_project: Callback<String>,
+    close_scratch: Callback<()>,
     new_session: Callback<web_sys::MouseEvent>,
     new_folder: Callback<web_sys::MouseEvent>,
     open_files: Callback<web_sys::MouseEvent>,
@@ -67,6 +69,7 @@ pub(super) fn Sidebar(
         show_proj_menu,
         show_projects,
         demo_mode,
+        scratch_mode,
         project_info,
         proj_list,
         sessions,
@@ -114,20 +117,30 @@ pub(super) fn Sidebar(
         <aside class="sidebar" class:collapsed=move || !show_sidebar.get()
             style=move || format!("--sidebar-width:{}px", sidebar_w.get())>
             <div class="sidebar-head">
-                <button class="side-back" title=move || t(locale.get(), "sidebar.back_projects")
-                    aria-label=move || t(locale.get(), "sidebar.back_projects")
-                    on:click=move |_| { show_proj_menu.set(false); demo_mode.set(false); show_projects.set(true); }>
+                <button class="side-back"
+                    title=move || t(locale.get(), if scratch_mode.get() { "scratch.close" } else { "sidebar.back_projects" })
+                    aria-label=move || t(locale.get(), if scratch_mode.get() { "scratch.close" } else { "sidebar.back_projects" })
+                    on:click=move |_| {
+                        show_proj_menu.set(false);
+                        if scratch_mode.get_untracked() {
+                            close_scratch.call(());
+                        } else {
+                            demo_mode.set(false);
+                            show_projects.set(true);
+                        }
+                    }>
                     <span class="gi back" aria-hidden="true"></span>
                 </button>
                 <button class="proj-switch" class:active=move || show_proj_menu.get()
-                    title=move || if demo_mode.get() { t(locale.get(), "projects.example").to_string() } else { project_info.get().map(|p| p.name.clone()).unwrap_or_else(|| t(locale.get(), "projects.opening").into()) }
-                    on:click=move |ev| toggle_proj_menu.call(ev)>
-                    <span class="proj-name">{move || if demo_mode.get() { t(locale.get(), "projects.example").to_string() } else { project_info.get().map(|p| p.name.clone()).unwrap_or_else(|| t(locale.get(), "projects.opening").into()) }}</span>
-                    <span class="caret">"▾"</span>
+                    disabled=move || scratch_mode.get()
+                    title=move || if scratch_mode.get() { t(locale.get(), "scratch.title").to_string() } else if demo_mode.get() { t(locale.get(), "projects.example").to_string() } else { project_info.get().map(|p| p.name.clone()).unwrap_or_else(|| t(locale.get(), "projects.opening").into()) }
+                    on:click=move |ev| if !scratch_mode.get_untracked() { toggle_proj_menu.call(ev) }>
+                    <span class="proj-name">{move || if scratch_mode.get() { t(locale.get(), "scratch.title").to_string() } else if demo_mode.get() { t(locale.get(), "projects.example").to_string() } else { project_info.get().map(|p| p.name.clone()).unwrap_or_else(|| t(locale.get(), "projects.opening").into()) }}</span>
+                    {move || (!scratch_mode.get()).then(|| view! { <span class="caret">"▾"</span> })}
                 </button>
                 <button class="icon-btn" title=move || t(locale.get(), "sidebar.collapse") on:click=move |_| show_sidebar.set(false)>{compose_icon("chevron-left")}</button>
             </div>
-            {move || show_proj_menu.get().then(|| view! {
+            {move || (show_proj_menu.get() && !scratch_mode.get()).then(|| view! {
                 <div class="proj-menu-backdrop" on:click=move |_| show_proj_menu.set(false)></div>
                 <div class="proj-menu">
                     <button type="button" class="proj-menu-item" on:click=move |ev| open_proj_settings.call(ev)>
@@ -158,14 +171,14 @@ pub(super) fn Sidebar(
                     </div>
                 </div>
             })}
-            <nav class="nav">
+            {move || (!scratch_mode.get()).then(|| view! { <nav class="nav">
                 <button class="side-btn primary" title=move || t(locale.get(), "sidebar.new_session") on:click=move |ev| new_session.call(ev)><span class="gi plus"></span>{move || t(locale.get(), "sidebar.new_session")}</button>
                 <button class="side-btn" title=move || t(locale.get(), "sidebar.new_folder") on:click=move |ev| new_folder.call(ev)><span class="gi folder"></span>{move || t(locale.get(), "sidebar.new_folder")}</button>
                 <button class="side-btn" title=move || t(locale.get(), "sidebar.files") on:click=move |ev| open_files.call(ev)><span class="gi doc"></span>{move || t(locale.get(), "sidebar.files")}</button>
                 <button class="side-btn" title=move || t(locale.get(), "sidebar.graph") on:click=move |ev| open_research_graph.call(ev)>{compose_icon("branch")}{move || t(locale.get(), "sidebar.graph")}</button>
                 <button class="side-btn" title=move || t(locale.get(), "sidebar.library") on:click=move |ev| open_library.call(ev)>{compose_icon("star")}{move || t(locale.get(), "sidebar.library")}</button>
-            </nav>
-            {move || (!demo_mode.get()).then(|| {
+            </nav> })}
+            {move || (!demo_mode.get() && !scratch_mode.get()).then(|| {
                 let loc = locale.get();
                 let group_opts = [("none", "sidebar.group_none"), ("folder", "sidebar.group_folder"), ("date", "sidebar.group_date")];
                 let sort_opts = [("newest", "sidebar.sort_newest"), ("name", "sidebar.sort_name")];
@@ -213,6 +226,9 @@ pub(super) fn Sidebar(
             <div class="side-list">
                 {move || {
                     let loc = locale.get();
+                    if scratch_mode.get() {
+                        return view! { <div class="side-hint scratch-hint">{t(loc, "scratch.destroy_hint")}</div> }.into_view();
+                    }
                     // Demo ("Example project") mode: the session list shows the bundled
                     // demos; clicking one renders its read-only transcript via load_demo.
                     if demo_mode.get() {
@@ -501,7 +517,7 @@ pub(super) fn Sidebar(
             </div>
             {move || {
                 let load_older = load_older_sessions_button.clone();
-                session_history_cursor.get().is_some().then(|| view! {
+                (!scratch_mode.get() && session_history_cursor.get().is_some()).then(|| view! {
                     <button type="button" class="side-load-more"
                         disabled=move || session_history_loading.get()
                         on:click=move |_| load_older.call(())>
@@ -522,7 +538,7 @@ pub(super) fn Sidebar(
                         <span class="update-card-arrow" aria-hidden="true">"→"</span>
                     </button>
                 })}
-                {move || project_info.get().map(|p| {
+                {move || (!scratch_mode.get()).then(|| project_info.get()).flatten().map(|p| {
                     let loc = locale.get();
                     view! {
                     <div class="proj-meta">
@@ -533,7 +549,9 @@ pub(super) fn Sidebar(
                         ])}</span>
                     </div>
                 }})}
-                <button class="side-btn" title=move || t(locale.get(), "sidebar.capabilities") on:click=move |ev| open_capabilities.call(ev)><span class="gi grid"></span>{move || t(locale.get(), "sidebar.capabilities")}</button>
+                {move || (!scratch_mode.get()).then(|| view! {
+                    <button class="side-btn" title=move || t(locale.get(), "sidebar.capabilities") on:click=move |ev| open_capabilities.call(ev)><span class="gi grid"></span>{move || t(locale.get(), "sidebar.capabilities")}</button>
+                })}
                 <button class="side-btn" title=move || t(locale.get(), "sidebar.settings") on:click=move |ev| open_settings.call(ev)><span class="gi gear"></span>{move || t(locale.get(), "sidebar.settings")}</button>
             </div>
         </aside>

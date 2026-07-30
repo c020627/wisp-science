@@ -2,6 +2,44 @@
 
 use super::*;
 
+const SCRATCH_PROJECT_PREFIX: &str = "scratch-";
+
+fn scratch_project_id() -> String {
+    format!("{SCRATCH_PROJECT_PREFIX}{}", Uuid::new_v4())
+}
+
+fn scratch_project_token(id: &str) -> Option<&str> {
+    let token = id.strip_prefix(SCRATCH_PROJECT_PREFIX)?;
+    Uuid::parse_str(token).ok()?;
+    Some(token)
+}
+
+pub(super) fn is_scratch_project_id(id: &str) -> bool {
+    scratch_project_token(id).is_some()
+}
+
+fn scratch_workspace(state: &AppState, id: &str) -> Option<PathBuf> {
+    Some(
+        state
+            .app_data
+            .join("scratch")
+            .join(scratch_project_token(id)?),
+    )
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ScratchChat {
+    project: ProjectInfo,
+    session_id: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ClosedScratchChat {
+    session_ids: Vec<String>,
+}
+
 #[tauri::command]
 pub(super) async fn get_research_graph(
     state: State<'_, AppState>,
@@ -113,9 +151,8 @@ pub(super) async fn create_project(
 pub(super) async fn cancel_project_sessions(state: &AppState, project_id: &str) {
     let frame_ids: Vec<String> = state
         .store
-        .list_sessions(project_id)
+        .list_project_frame_ids(project_id)
         .await
-        .map(|rows| rows.into_iter().map(|(id, ..)| id).collect())
         .unwrap_or_default();
     let runtimes = {
         let sessions = state.sessions.lock().await;
@@ -129,6 +166,14 @@ pub(super) async fn cancel_project_sessions(state: &AppState, project_id: &str) 
         rt.cancel.store(true, Ordering::SeqCst);
     }
     for fid in &frame_ids {
+        if let Some(pending) = state.confirms.lock().unwrap().remove(fid) {
+            let _ = pending.tx.send(wisp_tools::ConfirmDecision::Denied {
+                feedback: Some("Conversation closed.".into()),
+            });
+        }
+        state.awaiting_confirm.lock().unwrap().remove(fid);
+        state.device_hub.resolve_needs_user(fid);
+        state.remove_notification_window(fid);
         acp::cancel_frame(state, fid).await;
     }
     for (_, rt) in &runtimes {
@@ -147,6 +192,223 @@ pub(super) async fn cancel_project_sessions(state: &AppState, project_id: &str) 
     let mut running = state.running_turns.lock().await;
     for fid in &frame_ids {
         running.remove(fid);
+    }
+}
+
+async fn restore_durable_project(state: &AppState, label: &str) {
+    let preferred = state
+        .store
+        .get_setting("active_project_id")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "default".into());
+    let fallback = match state.store.is_ephemeral_project(&preferred).await {
+        Ok(false) => preferred,
+        _ => "default".into(),
+    };
+    for id in [fallback.as_str(), "default"] {
+        if let Ok((project, _, _)) = load_active_project(state, id).await {
+            state.set_active(label, project);
+            state.set_active_frame(label, None);
+            break;
+        }
+    }
+}
+
+async fn destroy_scratch_project(
+    state: &AppState,
+    terminals: &terminal_sessions::TerminalManager,
+    label: &str,
+    id: &str,
+) -> Result<Vec<String>, String> {
+    if scratch_project_token(id).is_none()
+        || !state
+            .store
+            .is_ephemeral_project(id)
+            .await
+            .map_err(|error| error.to_string())?
+    {
+        return Err("Quick chat not found.".into());
+    }
+    let session_ids = state
+        .store
+        .list_project_frame_ids(id)
+        .await
+        .map_err(|error| error.to_string())?;
+    cancel_project_sessions(state, id).await;
+    let approval_snapshot = {
+        let mut grants = state.approval_grants.lock().unwrap();
+        for session_id in &session_ids {
+            grants.session.remove(session_id);
+        }
+        grants.project.remove(id);
+        grants.clone()
+    };
+    save_approval_grants(&state.store, &approval_snapshot).await?;
+    state.runtime_manager.stop_project(id).await;
+    terminals.close_project(id);
+    state
+        .store
+        .delete_project(id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let is_active = state
+        .active
+        .read()
+        .unwrap()
+        .get(label)
+        .is_some_and(|project| project.id == id);
+    if is_active {
+        restore_durable_project(state, label).await;
+    }
+    if let Some(workspace) = scratch_workspace(state, id) {
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+    Ok(session_ids)
+}
+
+#[tauri::command]
+pub(super) async fn start_scratch_chat(
+    state: State<'_, AppState>,
+    terminals: State<'_, terminal_sessions::TerminalManager>,
+    window: tauri::WebviewWindow,
+) -> Result<ScratchChat, String> {
+    let previous = state
+        .active
+        .read()
+        .unwrap()
+        .get(window.label())
+        .map(|project| project.id.clone());
+    if let Some(previous) = previous.filter(|id| scratch_project_token(id).is_some()) {
+        destroy_scratch_project(&state, &terminals, window.label(), &previous).await?;
+    }
+    let id = scratch_project_id();
+    let workspace =
+        scratch_workspace(&state, &id).ok_or_else(|| "Invalid quick chat id.".to_string())?;
+    std::fs::create_dir_all(&workspace)
+        .map_err(|error| format!("Failed to create quick chat workspace: {error}"))?;
+    if let Err(error) = state
+        .store
+        .create_ephemeral_project(&id, "Quick chat", &workspace.to_string_lossy())
+        .await
+    {
+        let _ = std::fs::remove_dir_all(&workspace);
+        return Err(error.to_string());
+    }
+    let result = async {
+        let (project, _, _) = load_active_project(&state, &id).await?;
+        let session_id = create_session_frame(&state.store, &id).await?;
+        state.set_active(window.label(), project);
+        state.set_active_frame(window.label(), Some(session_id.clone()));
+        Ok(ScratchChat {
+            project: build_project_info(&state, window.label()).await,
+            session_id,
+        })
+    }
+    .await;
+    if result.is_err() {
+        let _ = destroy_scratch_project(&state, &terminals, window.label(), &id).await;
+    }
+    result
+}
+
+#[tauri::command]
+pub(super) async fn close_scratch_chat(
+    state: State<'_, AppState>,
+    terminals: State<'_, terminal_sessions::TerminalManager>,
+    window: tauri::WebviewWindow,
+    id: String,
+) -> Result<ClosedScratchChat, String> {
+    Ok(ClosedScratchChat {
+        session_ids: destroy_scratch_project(&state, &terminals, window.label(), &id).await?,
+    })
+}
+
+pub(super) async fn close_window_scratch_chat(
+    app: &AppHandle,
+    label: &str,
+    captured_id: Option<String>,
+) {
+    let state = app.state::<AppState>();
+    let id = captured_id.or_else(|| {
+        state
+            .active
+            .read()
+            .unwrap()
+            .get(label)
+            .map(|project| project.id.clone())
+    });
+    let Some(id) = id.filter(|id| scratch_project_token(id).is_some()) else {
+        return;
+    };
+    let terminals = app.state::<terminal_sessions::TerminalManager>();
+    let _ = destroy_scratch_project(&state, &terminals, label, &id).await;
+}
+
+pub(super) async fn purge_stale_scratch_projects(
+    store: &Store,
+    app_data: &Path,
+) -> Result<(), String> {
+    for (id, _) in store
+        .list_ephemeral_projects()
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        store
+            .delete_project(&id)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    let root = app_data.join("scratch");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root)
+        .map_err(|error| format!("Failed to prepare quick chat storage: {error}"))
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::*;
+
+    #[test]
+    fn scratch_ids_cannot_escape_the_managed_directory() {
+        assert!(is_scratch_project_id(&scratch_project_id()));
+        assert!(!is_scratch_project_id("scratch-../../keep"));
+        assert!(!is_scratch_project_id("default"));
+    }
+
+    #[tokio::test]
+    async fn startup_purge_removes_stale_quick_chats_only() {
+        let base = std::env::temp_dir().join(format!("wisp_scratch_{}", Uuid::new_v4()));
+        let app_data = base.join("app-data");
+        let scratch_root = app_data.join("scratch");
+        let keep = base.join("keep");
+        std::fs::create_dir_all(&keep).unwrap();
+        std::fs::write(keep.join("user.txt"), "keep").unwrap();
+
+        let store = Store::open(&base.join("wisp.sqlite")).await.unwrap();
+        let id = scratch_project_id();
+        let workspace = scratch_root.join(scratch_project_token(&id).unwrap());
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("temporary.txt"), "discard").unwrap();
+        store
+            .create_ephemeral_project(&id, "Quick chat", &workspace.to_string_lossy())
+            .await
+            .unwrap();
+
+        purge_stale_scratch_projects(&store, &app_data)
+            .await
+            .unwrap();
+
+        assert!(store.get_project(&id).await.unwrap().is_none());
+        assert!(scratch_root.is_dir());
+        assert_eq!(std::fs::read_dir(&scratch_root).unwrap().count(), 0);
+        assert_eq!(
+            std::fs::read_to_string(keep.join("user.txt")).unwrap(),
+            "keep"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(base);
     }
 }
 

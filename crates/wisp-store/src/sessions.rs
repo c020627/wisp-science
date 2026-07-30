@@ -163,7 +163,8 @@ impl Store {
         let row: Option<(String, String)> = sqlx::query_as(
             "SELECT m.frame_id, f.project_id \
              FROM messages m JOIN frames f ON f.id=m.frame_id \
-             WHERE m.role='user' AND f.parent_frame_id=f.id \
+             JOIN projects p ON p.id=f.project_id \
+             WHERE m.role='user' AND f.parent_frame_id=f.id AND p.ephemeral=0 \
              ORDER BY m.ts DESC, m.rowid DESC LIMIT 1",
         )
         .fetch_optional(&self.pool)
@@ -195,8 +196,8 @@ impl Store {
                 (SELECT role FROM messages m WHERE m.frame_id = f.id ORDER BY m.seq DESC LIMIT 1) AS last_role, \
                 (SELECT COALESCE(MAX(ts), f.updated_at) FROM messages m WHERE m.frame_id = f.id) AS activity_at, \
                 (SELECT COALESCE(MAX(ts), f.updated_at) FROM messages m WHERE m.frame_id = f.id) > f.seen_at AS unseen \
-             FROM frames f \
-             WHERE f.parent_frame_id = f.id \
+             FROM frames f JOIN projects p ON p.id=f.project_id \
+             WHERE f.parent_frame_id = f.id AND p.ephemeral=0 \
                AND EXISTS (SELECT 1 FROM messages mm WHERE mm.frame_id = f.id AND mm.role='user') \
              ORDER BY activity_at DESC, f.rowid DESC LIMIT ?",
         )
@@ -1293,6 +1294,7 @@ impl Store {
                     (SELECT COALESCE(MAX(ts), f.updated_at) FROM messages m WHERE m.frame_id=f.id) > f.seen_at AS unseen \
              FROM frames f JOIN projects p ON p.id=f.project_id \
              WHERE f.parent_frame_id=f.id \
+               AND (? IS NOT NULL OR ? IS NOT NULL OR p.ephemeral=0) \
                AND EXISTS (SELECT 1 FROM messages mm WHERE mm.frame_id=f.id AND mm.role='user') \
                AND (? IS NULL OR f.project_id=?) \
                AND (? IS NULL OR f.id=?) \
@@ -1300,6 +1302,8 @@ impl Store {
                     (SELECT content FROM messages m WHERE m.frame_id=f.id AND m.role='user' ORDER BY m.seq ASC LIMIT 1), '')) LIKE ?) \
              ORDER BY activity_at DESC, f.rowid DESC LIMIT ?",
         )
+        .bind(project_id)
+        .bind(session_id)
         .bind(project_id)
         .bind(project_id)
         .bind(session_id)
@@ -1350,7 +1354,8 @@ impl Store {
              FROM session_ui_events e \
              JOIN frames f ON f.id = e.frame_id \
              JOIN frames r ON r.id = COALESCE(f.root_frame_id, f.id) \
-             WHERE e.event_json LIKE '{\"kind\":\"Usage\"%' \
+             JOIN projects p ON p.id = r.project_id \
+             WHERE e.event_json LIKE '{\"kind\":\"Usage\"%' AND p.ephemeral=0 \
              GROUP BY r.id ORDER BY r.updated_at DESC",
         )
         .fetch_all(&self.pool)

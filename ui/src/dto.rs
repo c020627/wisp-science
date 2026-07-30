@@ -1617,6 +1617,20 @@ pub(crate) struct ProjectInfo {
     pub(crate) has_api_key: bool,
 }
 
+#[derive(Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ScratchChat {
+    pub(crate) project: ProjectInfo,
+    pub(crate) session_id: String,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ClosedScratchChat {
+    #[serde(default)]
+    pub(crate) session_ids: Vec<String>,
+}
+
 #[derive(Clone, Deserialize, PartialEq)]
 pub(crate) struct ProjectSummary {
     pub(crate) id: String,

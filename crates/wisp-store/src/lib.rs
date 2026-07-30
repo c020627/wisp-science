@@ -90,6 +90,7 @@ const EXTERNAL_SESSION_CACHE_MIGRATION: &str = "0025_external_session_cache";
 const TURN_FILE_UNDO_MIGRATION: &str = "0026_turn_file_undo";
 const SESSION_BRANCH_LINEAGE_MIGRATION: &str = "0027_session_branch_lineage";
 const ASK_USER_REQUESTS_MIGRATION: &str = "0028_ask_user_requests";
+const EPHEMERAL_PROJECTS_MIGRATION: &str = "0029_ephemeral_projects";
 
 #[derive(Clone)]
 pub struct Store {
@@ -415,6 +416,15 @@ impl Store {
             .execute(pool)
             .await?;
             Self::record_migration(pool, ASK_USER_REQUESTS_MIGRATION).await?;
+        }
+        if !Self::migration_applied(pool, EPHEMERAL_PROJECTS_MIGRATION).await? {
+            Self::add_columns_if_missing(
+                pool,
+                "projects",
+                &[("ephemeral", "INTEGER NOT NULL DEFAULT 0")],
+            )
+            .await?;
+            Self::record_migration(pool, EPHEMERAL_PROJECTS_MIGRATION).await?;
         }
         Ok(())
     }
